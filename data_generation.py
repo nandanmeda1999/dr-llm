@@ -279,7 +279,7 @@ class MCTS:
             return float(grade_answer(pred_answer, correct_answer)), raw_response
         elif is_gsm8k:
             pred_answer = extract_answer_gsm8k(raw_response.strip())
-            print("result:", raw_response, "pred_answer:", pred_answer, "correct_answer?:", float(pred_answer == correct_answer))
+            print("Correct Answer:", correct_answer, "Predicted Answer:", pred_answer)
             if pred_answer is None:
                 return 0.0, raw_response
             return float(pred_answer == correct_answer), raw_response
@@ -290,13 +290,16 @@ class MCTS:
             test_code = item["test"] +  f"\ncheck({item['entry_point']})"
             reference = [test_code]
             score = humaneval_metric.compute(references=reference, predictions=result, timeout=10.0)
+            print("Score:", score)
             return score[0]['pass@1'].item(), raw_response
         elif is_medqa:
             pred_answer = re.match(r"^(?:Answer:\s*)?([A-Da-d])(?:\b.*)?$", raw_response.strip(), re.MULTILINE)
             if not pred_answer:
+                print("Correct Answer:", correct_answer, "Predicted Answer: None")
                 return 0.0, raw_response
             matched_group = pred_answer.group(1) or pred_answer.group(2)
             response = matched_group.strip()[0]
+            print("Correct Answer:", correct_answer, "Predicted Answer:", response)
             return float(correct_answer.lower().strip()[0] == response.lower()), raw_response
         else:
             pred_answer = re.match(r"^(?:Answer:\s*)?([A-Da-d])\.?$", raw_response.strip())
