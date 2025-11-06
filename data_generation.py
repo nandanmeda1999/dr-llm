@@ -6,10 +6,12 @@ import logging
 from typing import List, Dict, Any, Optional, Tuple
 from dataclasses import dataclass
 import numpy as np
+from fractions import Fraction
 
 import torch
 from transformers import (
     AutoTokenizer,
+    AutoConfig,
     # LlamaForCausalLM,
     OlmoeForCausalLM,
     Qwen3ForCausalLM,
@@ -28,10 +30,17 @@ from prompts import (
     answer_math_base, 
     format_choices, 
     format_choices_base,
+    answer_human_eval,
+    answer_llama_math,
+    answer_medqa
 )
-from mathruler.grader import extract_boxed_content, grade_answer
+# from mathruler.grader import extract_boxed_content, grade_answer
 import torch.multiprocessing as mp
 
+from evaluate import load
+
+import os
+os.environ["HF_ALLOW_CODE_EVAL"] = "1"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -51,6 +60,8 @@ class MCTSConfig:
 SKIP_SIZE = [1, 2]  # Sizes for skip actions
 REPEAT_SIZE = [1]  # Sizes for repeat actions
 REPEAT_COUNT = [0, 1]  # Counts for repeat actions
+
+humaneval_metric = load("code_eval")
 
 def get_is_instruct(model_name: str) -> bool:
     m = model_name.lower()
@@ -190,8 +201,12 @@ class MCTSModel:
         
         self.tokenizer = AutoTokenizer.from_pretrained(model_name, trust_remote_code=True)
         self.rank = rank
-        CLS = get_model_cls(model_name)
-        self.model = CLS.from_pretrained(
+
+        config = AutoConfig.from_pretrained(model_name)
+        if len(config.architectures) != 1 or config.architectures[0] != 'LlamaForCausalLM':
+            raise ValueError(f"Unknown model architecture. Only LlamaForCausalLM is supported.")
+
+        self.model = LlamaForCausalLM.from_pretrained(
             model_name,
             torch_dtype=torch.float16,
             device_map={ "": f"cuda:{rank}" },
@@ -235,34 +250,61 @@ class MCTSModel:
         new_tokens = outputs[0][input_len:]
         response = self.tokenizer.decode(new_tokens, skip_special_tokens=True)
         self.model.model.layer_indices = original_layers  # Restore original layers
-        return response.strip()
+        return response #.strip()
 
 class MCTS:
     def __init__(self, model: MCTSModel, config: MCTSConfig):
         self.model = model
         self.config = config
 
-    def evaluate_path(self, input_text: str, correct_answer: str, path: LayerPath) -> float:
+    def evaluate_path(self, input_text: str, correct_answer: str, path: LayerPath, item=None) -> float:
         is_dart = "dart" in self.config.dataset
+        is_gsm8k = "gsm8k" in self.config.dataset
+        is_humaneval = "humaneval" in self.config.dataset
+        is_medqa = "medqa" in self.config.dataset
         is_instruct = get_is_instruct(self.config.model_name)
         max_new_tokens = 15 if is_dart else (10 if is_instruct else 2)
+        max_new_tokens = 256 if is_gsm8k else max_new_tokens
+        max_new_tokens = 1024 if is_humaneval else max_new_tokens
+        max_new_tokens = 10 if (is_medqa) else max_new_tokens
         raw_response = self.model.generate_with_path(
             input_text, 
             path,
             max_new_tokens=max_new_tokens,
         )
-        # print(f"Evaluating path: {path}\nResponse: {response} -- Correct: {correct_answer}")
         if is_dart:
             # HACK: add boxed for base models
             if "boxed" in input_text and not is_instruct: raw_response = "\\boxed{" + raw_response
             pred_answer = extract_boxed_content(raw_response.strip())
             return float(grade_answer(pred_answer, correct_answer)), raw_response
-        pred_answer = re.match(r"^(?:Answer:\s*)?([A-Da-d])\.?$", raw_response.strip())
-        if not pred_answer:
-            return 0.0, raw_response
-        matched_group = pred_answer.group(1) or pred_answer.group(2)
-        response = matched_group.strip()[0]
-        return float(correct_answer.lower().strip()[0] == response.lower()), raw_response
+        elif is_gsm8k:
+            pred_answer = extract_answer_gsm8k(raw_response.strip())
+            print("result:", raw_response, "pred_answer:", pred_answer, "correct_answer?:", float(pred_answer == correct_answer))
+            if pred_answer is None:
+                return 0.0, raw_response
+            return float(pred_answer == correct_answer), raw_response
+        elif is_humaneval:
+            raw_response = extract_code_block(raw_response)
+            prompt = item["prompt"] + "\n"
+            result = [[prompt + raw_response]]
+            test_code = item["test"] +  f"\ncheck({item['entry_point']})"
+            reference = [test_code]
+            score = humaneval_metric.compute(references=reference, predictions=result, timeout=10.0)
+            return score[0]['pass@1'].item(), raw_response
+        elif is_medqa:
+            pred_answer = re.match(r"^(?:Answer:\s*)?([A-Da-d])(?:\b.*)?$", raw_response.strip(), re.MULTILINE)
+            if not pred_answer:
+                return 0.0, raw_response
+            matched_group = pred_answer.group(1) or pred_answer.group(2)
+            response = matched_group.strip()[0]
+            return float(correct_answer.lower().strip()[0] == response.lower()), raw_response
+        else:
+            pred_answer = re.match(r"^(?:Answer:\s*)?([A-Da-d])\.?$", raw_response.strip())
+            if not pred_answer:
+                return 0.0, raw_response
+            matched_group = pred_answer.group(1) or pred_answer.group(2)
+            response = matched_group.strip()[0]
+            return float(correct_answer.lower().strip()[0] == response.lower()), raw_response
 
     def select_node(self, node: MCTSNode, total_visits: int) -> MCTSNode:
         while not node.is_leaf():
@@ -276,7 +318,7 @@ class MCTS:
                 )
         return node
     
-    def search(self, input_text: str, correct_answer: str, original_correct: float) -> Tuple[LayerPath, float]:
+    def search(self, input_text: str, correct_answer: str, original_correct: float, item=None) -> Tuple[LayerPath, float]:
         """Run MCTS to find optimal path for given input"""
         # Initialize root with default path
         root = MCTSNode(self.model.default_path, num_layers=self.model.num_layers)
@@ -294,7 +336,7 @@ class MCTS:
             if node.path in evaluated_paths:
                 reward = evaluated_paths[node.path]
             else:
-                reward, _ = self.evaluate_path(input_text, correct_answer, node.path)
+                reward, _ = self.evaluate_path(input_text, correct_answer, node.path, item=item)
                 evaluated_paths[node.path] = reward
             if reward > 0.5 and node.path.length < best_length:
                 best_length = node.path.length
@@ -309,17 +351,24 @@ class MCTS:
         # logger.info(f"[GPU {torch.cuda.current_device()}] MCTS simulation solution found at {simulation}/{self.config.num_simulations} with GT accuracy {evaluated_paths[self.model.default_path]}")
         return good_paths
 
-def prepare_arc_data(dataset_name: str = "arc_easy", is_instruct: bool=True) -> List[Dict[str, Any]]:
+def prepare_arc_data(dataset_name: str = "arc_easy", is_instruct: bool=True, dataset_range=None) -> List[Dict[str, Any]]:
     # put a seed of 42
     random.seed(42)
+    start, end = dataset_range
     if dataset_name == "arc_easy":
-        dataset = load_dataset("allenai/ai2_arc", "ARC-Easy", split="train") # .select(range(100))
+        dataset = load_dataset("allenai/ai2_arc", "ARC-Easy", split="train")
     elif dataset_name =="arc_challenge":
         dataset = load_dataset("allenai/ai2_arc", "ARC-Challenge", split="train")
     elif "dart" in dataset_name:
         level = int(dataset_name.split("-")[-1])
         dataset = load_dataset("hkust-nlp/dart-math-pool-math", split="train")
         dataset = dataset.filter(lambda x: x['query_metadata']['level'] == level, num_proc=32) 
+    elif dataset_name == "gsm8k":
+        dataset = load_dataset("gsm8k", "main", split="train").select(range(start, end))
+    elif dataset_name == "humaneval":
+        dataset = load_dataset("openai_humaneval", split="test").select(range(start, end))
+    elif dataset_name == "medqa":
+        dataset = load_dataset("GBaker/MedQA-USMLE-4-options-hf", split="train").select(range(start, end))
         
     def prepare_arc_sample(item):
         question = item["question"]
@@ -340,14 +389,120 @@ def prepare_arc_data(dataset_name: str = "arc_easy", is_instruct: bool=True) -> 
         input_text = prompt_template.format(question=question)
         return {"input": input_text, "correct": answer_key}
     
+    def prepare_gsm8k_sample(item):
+        question = item["question"]
+        prompt_template = answer_llama_math
+        input_text = prompt_template.format(question=question)
+        answer = extract_answer_gsm8k(item["answer"])
+        return {"input": input_text, "correct": answer}
+
+    def prepare_humaneval_sample(item):
+        question = item["prompt"]
+        answer = item["canonical_solution"].strip().split("\n")[-1]
+        prompt_template = answer_human_eval
+        input_text = prompt_template.format(question=question, language="python")
+        func_name = item["entry_point"]
+        return {"input": input_text, "correct": answer, "item": item}
+
+    def prepare_medqa_sample(item):
+        sent1 = item["sent1"]
+        endings = [item[f"ending{i}"] for i in range(4)]
+        labels = ['A', 'B', 'C', 'D']
+        answer_key = labels[item["label"]]
+        prompt_template = answer_medqa 
+        input_text = prompt_template.format(
+            sent1=sent1,
+            ending0=endings[0],
+            ending1=endings[1],
+            ending2=endings[2],
+            ending3=endings[3],
+        )
+        return {"input": input_text, "correct": answer_key}
+    
     samples = []
-    prepare_func = prepare_dart_sample if "dart" in dataset_name else prepare_arc_sample
+    if dataset_name == "humaneval":
+        prepare_func = prepare_humaneval_sample
+    elif dataset_name == "medqa":
+        prepare_func = prepare_medqa_sample
+    elif "dart" in dataset_name:
+        prepare_func = prepare_dart_sample
+    elif dataset_name == "gsm8k":
+        prepare_func = prepare_gsm8k_sample
+    else:
+        prepare_func = prepare_arc_sample
+
     for item in tqdm(dataset, desc="Preparing Eval samples"):
         sample = prepare_func(item)
         samples.append(sample)
     
     return samples
 
+def is_number(s):
+    try:
+        float(s)
+        return True
+    except ValueError:
+        pass
+    try:
+        import unicodedata
+        unicodedata.numeric(s)
+        return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+def extract_answer_gsm8k(output: str) -> Optional[str]:
+    ANS_RE = re.compile(r"#### (\-?[0-9\.\,]+)")
+    match = ANS_RE.search(output.strip())
+    if match:
+        match_str = match.group(1).strip()
+        match_str = match_str.replace(",", "")
+        return match_str
+    match = re.search(r"\\boxed\{(-?\d+(\.\d+)?)\}", output.strip())
+    if match:
+        return match.group(1)
+    # for WizardMath
+    try:
+        text = output.split('The answer is: ')
+        if len(text) > 1:
+            extract_ans = text[-1].strip()
+            match = re.search(r'[\-+]?\d*[\.,/]?\d+', extract_ans)
+            if match:
+                if '/' in match.group():
+                    denominator = match.group().split('/')[1]
+                    numerator = match.group().split('/')[0]
+                    if is_number(denominator) == True and is_number(numerator) == True:
+                        if denominator == '0':
+                            return str(round(float(numerator.replace(',', ''))))
+                        else:
+                            frac = Fraction(match.group().replace(',', ''))
+                            num_numerator = frac.numerator
+                            num_denominator = frac.denominator
+                            return str(round(float(num_numerator / num_denominator)))
+                    else:
+                        return None
+                else:
+                    if float(match.group().replace(',', '')) == float('inf'):
+                        return None
+                    return str(round(float(match.group().replace(',', ''))))
+            else:
+                return None
+    except Exception as e:
+        return None
+
+
+    # print(f"Warning: No answer found in GSM8K item")
+    return None
+
+import re
+
+def extract_code_block(text):
+    match = re.search(r"```(?:python)?\n(.*?)```", text, re.DOTALL)
+    if match:
+        return match.group(1).strip()
+    if "```" in text: # for CodeLlama3-8B-Python
+        return text.split("```")[0]
+    return text.strip()  # fallback if no code fences
 
 
 def worker_evaluate(rank: int, samples: List[Dict], required_samples, is_train: bool, config: MCTSConfig):
@@ -370,41 +525,52 @@ def worker_evaluate(rank: int, samples: List[Dict], required_samples, is_train: 
     # target_accuracy = random.randint(8,20) / 100
     target_accuracy = 0.30
     for i, sample in enumerate(tqdm(samples, desc=f"[GPU {rank}]")):
-        original_correct, _ = mcts.evaluate_path(sample["input"], sample["correct"], model.default_path)
-        best_paths = mcts.search(sample["input"], sample["correct"], original_correct)
+        item = sample.get("item", None)
+        original_correct, _ = mcts.evaluate_path(sample["input"], sample["correct"], model.default_path, item=item)
+        best_paths = mcts.search(sample["input"], sample["correct"], original_correct, item=item)
         local_results["visited_samples"] += 1
         is_correct = len(best_paths) > 0 
         if is_train and not is_correct: continue
         if not (float(is_correct) > original_correct) and len(local_results["improved_cases"]) >= required_samples:
             continue
         best_path = sorted(best_paths, key=lambda p: (p.length, p.unique_layers))[0] if best_paths else model.default_path
-        if len(local_results["improved_cases"]) < required_samples:
-            local_results["original_correct"].append(int(original_correct > 0.5))
-            local_results['mcts_correct'].append(int(is_correct))
-            local_results["improved_cases"].append(float(is_correct) > original_correct)
-            local_results["path_lengths"].append(best_path.length)
-            local_results["unique_layers"].append(best_path.unique_layers)
-            local_results["best_path"].append(best_path.layers)
-            local_results["good_paths"].append([p.layers for p in best_paths])
-            local_results["best_response"].append(sample["correct"])
-            local_results["questions"].append(sample["input"])
-        else:
-            first_noncorrect_index = next((i for i, v in enumerate(local_results["improved_cases"]) if not v), None)
-            if first_noncorrect_index is None: break
-            local_results["original_correct"][first_noncorrect_index] = int(original_correct > 0.5)
-            local_results['mcts_correct'][first_noncorrect_index] = int(is_correct)
-            local_results["improved_cases"][first_noncorrect_index] = float(is_correct) > original_correct
-            local_results["path_lengths"][first_noncorrect_index] = best_path.length 
-            local_results["unique_layers"][first_noncorrect_index] = best_path.unique_layers
-            local_results["best_path"][first_noncorrect_index] = best_path.layers
-            local_results["good_paths"][first_noncorrect_index] = [p.layers for p in best_paths]
-            local_results["best_response"][first_noncorrect_index] = sample["correct"]
-            local_results["questions"][first_noncorrect_index] = sample["input"]
+        local_results["original_correct"].append(int(original_correct > 0.5))
+        local_results['mcts_correct'].append(int(is_correct))
+        local_results["improved_cases"].append(float(is_correct) > original_correct)
+        local_results["path_lengths"].append(best_path.length)
+        local_results["unique_layers"].append(best_path.unique_layers)
+        local_results["best_path"].append(best_path.layers)
+        local_results["good_paths"].append([p.layers for p in best_paths])
+        local_results["best_response"].append(sample["correct"])
+        local_results["questions"].append(sample["input"])
+
+        # if len(local_results["improved_cases"]) < required_samples:
+        #     local_results["original_correct"].append(int(original_correct > 0.5))
+        #     local_results['mcts_correct'].append(int(is_correct))
+        #     local_results["improved_cases"].append(float(is_correct) > original_correct)
+        #     local_results["path_lengths"].append(best_path.length)
+        #     local_results["unique_layers"].append(best_path.unique_layers)
+        #     local_results["best_path"].append(best_path.layers)
+        #     local_results["good_paths"].append([p.layers for p in best_paths])
+        #     local_results["best_response"].append(sample["correct"])
+        #     local_results["questions"].append(sample["input"])
+        # else:
+        #     first_noncorrect_index = next((i for i, v in enumerate(local_results["improved_cases"]) if not v), None)
+        #     if first_noncorrect_index is None: break
+        #     local_results["original_correct"][first_noncorrect_index] = int(original_correct > 0.5)
+        #     local_results['mcts_correct'][first_noncorrect_index] = int(is_correct)
+        #     local_results["improved_cases"][first_noncorrect_index] = float(is_correct) > original_correct
+        #     local_results["path_lengths"][first_noncorrect_index] = best_path.length 
+        #     local_results["unique_layers"][first_noncorrect_index] = best_path.unique_layers
+        #     local_results["best_path"][first_noncorrect_index] = best_path.layers
+        #     local_results["good_paths"][first_noncorrect_index] = [p.layers for p in best_paths]
+        #     local_results["best_response"][first_noncorrect_index] = sample["correct"]
+        #     local_results["questions"][first_noncorrect_index] = sample["input"]
                 
-        if len(local_results["improved_cases"]) >= required_samples and \
-           sum(local_results["improved_cases"]) / len(local_results["improved_cases"]) >= target_accuracy:
-            logger.info(f"[GPU {rank}] Reached target accuracy: {target_accuracy * 100:.1f}%")
-            break
+        # if len(local_results["improved_cases"]) >= required_samples and \
+        #    sum(local_results["improved_cases"]) / len(local_results["improved_cases"]) >= target_accuracy:
+        #     logger.info(f"[GPU {rank}] Reached target accuracy: {target_accuracy * 100:.1f}%")
+        #     break
 
     return local_results
     
@@ -419,15 +585,28 @@ def evaluate_mcts(args):
                         model_name=args.model_name,
                         dataset=args.dataset)
     is_instruct = get_is_instruct(config.model_name)
-    all_samples = prepare_arc_data(args.dataset, is_instruct)
+    all_samples = prepare_arc_data(args.dataset, is_instruct, args.sample_range)
 
-    world_size = torch.cuda.device_count()
-    chunk_size = math.ceil(len(all_samples) / world_size)
-    chunks = [all_samples[i:i+chunk_size] for i in range(0, len(all_samples), chunk_size)]
-    required_samples = math.ceil(args.num_samples // world_size)
-    with mp.Pool(world_size) as pool:
-        worker_args = [(rank, chunks[rank], required_samples, args.is_train, config) for rank in range(world_size)]
-        all_results = pool.starmap(worker_evaluate, worker_args)
+    if args.dataset == "humaneval":
+        world_size = 1
+        chunk_size = math.ceil(len(all_samples) / world_size)
+        chunks = [all_samples[i:i+chunk_size] for i in range(0, len(all_samples), chunk_size)]
+        start, end = args.sample_range
+        num_samples = end - start
+        required_samples = math.ceil(num_samples // world_size)
+        worker_args = [0, chunks[0], required_samples, args.is_train, config]
+        all_results = [worker_evaluate(*worker_args)]
+    else:
+        world_size = torch.cuda.device_count()
+        print("Using world size:", world_size)
+        chunk_size = math.ceil(len(all_samples) / world_size)
+        chunks = [all_samples[i:i+chunk_size] for i in range(0, len(all_samples), chunk_size)]
+        start, end = args.sample_range
+        num_samples = end - start
+        required_samples = math.ceil(num_samples // world_size)
+        with mp.Pool(world_size) as pool:
+            worker_args = [(rank, chunks[rank], required_samples, args.is_train, config) for rank in range(world_size)]
+            all_results = pool.starmap(worker_evaluate, worker_args)
 
     # Aggregate results
     results = {
@@ -443,7 +622,7 @@ def evaluate_mcts(args):
         "random_prob": config.random_prob,
         "max_path_length": config.max_path_length,
         "world_size": world_size,
-        "num_samples": args.num_samples,
+        "num_samples": num_samples,
         "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
         "model_name": config.model_name,
         "dataset": args.dataset,
@@ -506,6 +685,7 @@ def evaluate_mcts(args):
 def parse_args():
     available_ds = ["arc_easy", "arc_challenge"]
     available_ds += [f"dart-{i}" for i in range(1,6)]
+    available_ds += ["humaneval", "gsm8k", "medqa"]
     parser = ArgumentParser(description="Run MCTS evaluation")
     parser.add_argument("--model_name", type=str, default="meta-llama/Llama-3.2-3B-Instruct")
     parser.add_argument("--num_simulations", type=int, default=200)
@@ -514,9 +694,10 @@ def parse_args():
     parser.add_argument("--random_prob", type=float, default=0.1)
     parser.add_argument("--max_path_length", type=int, default=40)
     parser.add_argument("--dataset", type=str, default="arc_easy", choices=available_ds)
-    parser.add_argument("--num_samples", type=int, default=100)
+    # parser.add_argument("--num_samples", type=int, default=100)
     parser.add_argument("--exp", type=str, default="mcts_parallel")
     parser.add_argument("--is_train", action="store_true")
+    parser.add_argument('--sample_range', nargs=2, type=int, required=True, metavar=('START', 'END'), help='Specify start and end of range (e.g., --range 1 10)')
     return parser.parse_args()
     
 

@@ -31,6 +31,30 @@ Answer: \\boxed{{5}}
 Question: {question}
 Answer: \\boxed{{"""
 
+answer_human_eval = '''
+Please continue to complete the function. You are not allowed to modify the given code and do the completion only. Please return all completed function in a codeblock. Here is the given code to do completion:
+{question}
+'''
+
+answer_llama_math = '''
+Below is an instruction that describes a task. Write a response that appropriately completes the request.\n\n### Instruction:\n{question}\n\n### Response:\n
+'''
+
+answer_ultramedical = '''
+Question: {question}
+Answer with a single letter (A, B, C, or D) and no explanation.
+'''
+
+answer_medqa = '''
+Question: {sent1}
+A. {ending0}
+B. {ending1}
+C. {ending2}
+D. {ending3}
+Your answer should start with "Answer: " and be followed by the letter of the answer you choose. Do not include any other text in your response.
+'''
+
+
 def format_choices(choices: List[str]) -> str:
     return "\n".join([f"{chr(65+i)}. {choice}" for i, choice in enumerate(choices)])
 
