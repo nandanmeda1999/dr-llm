@@ -135,6 +135,15 @@ class MCTSNode:
         random.shuffle(actions)
         return actions
     
+    def action_weight(self, action: dict) -> float:
+        """
+        Compute a weight for an MCTS action to bias expansion toward shorter paths.
+        """
+        if action['type'] == 'skip':
+            return 1.0 + action['size'] 
+        elif action['type'] == 'repeat':
+            return 1.0 / (action['size'] * (1 + action['count']))
+
     def is_fully_expanded(self) -> bool:
         return len(self.untried_actions) == 0
     
@@ -145,7 +154,13 @@ class MCTSNode:
         if not self.untried_actions:
             return self
         
-        action = self.untried_actions.pop()
+        weights = [self.action_weight(a) for a in self.untried_actions]
+        total_weight = sum(weights)
+        probs = [w / total_weight for w in weights]
+        idx = random.choices(range(len(self.untried_actions)), weights=probs, k=1)[0]
+
+        action = self.untried_actions.pop(idx)
+        # action = self.untried_actions.pop()
         
         if action['type'] == 'skip':
             new_path = self.path.skip_layers(action['start'], action['size'])
