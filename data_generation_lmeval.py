@@ -1,3 +1,14 @@
+"""
+Generate Dr.LLM MCTS predictions using lm-evaluation-harness (use the modfied version available at https://github.com/nandanmeda1999/lm-evaluation-harness).
+
+Examples:
+  python data_generation.py --dataset="gsm8k" --model_name="deepseek-ai/deepseek-math-7b-instruct" --num_simulations=50 --sample_range 0 100 --lmeval_metric exact_match --lmeval_filter flexible-extract
+    --num_simulations: Number of MCTS paths to explore during the search
+    --sample_range: Range of dataset indices (start and end) to obtain best path information for
+    --lmeval_metric: Metric to use for evaluation during the search. Choose one defined in the task's YAML config from lm-evaluation-harness.
+    --lmeval_filter: Filter to use to postprocess model outputs during the search. Choose one defined in the task's YAML config from lm-evaluation-harness. Only needed if the task defines multiple filters.
+"""
+
 import os
 import re
 import math

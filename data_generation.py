@@ -1,3 +1,12 @@
+"""
+Generate Dr.LLM MCTS predictions.
+
+Examples:
+  python data_generation.py --dataset="gsm8k" --model_name="deepseek-ai/deepseek-math-7b-instruct" --num_simulations=50 --sample_range 0 100
+    --num_simulations: number of MCTS paths to explore during the search
+    --sample_range: range of dataset indices (start and end) to obtain best path information for
+"""
+
 import os
 import re
 import math
@@ -44,6 +53,8 @@ os.environ["HF_ALLOW_CODE_EVAL"] = "1"
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+random.seed(1)
 
 @dataclass
 class MCTSConfig:
@@ -158,6 +169,7 @@ class MCTSNode:
         
         child = MCTSNode(new_path, parent=self, action=action_desc)
         self.children.append(child)
+        print("new expanded node:", child.path, child.action)
         return child
     
     def ucb_score(self, exploration_constant: float, total_visits: int, length_penalty: float) -> float:
@@ -319,6 +331,7 @@ class MCTS:
                     total_visits,
                     self.config.length_penalty
                 )
+            print("selected node:", node.path, node.action)
         return node
     
     def search(self, input_text: str, correct_answer: str, original_correct: float, item=None) -> Tuple[LayerPath, float]:
